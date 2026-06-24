@@ -1,0 +1,244 @@
+#!/bin/bash
+
+# ==============================================================================
+# 🚀 LABORATORIO PROFESIONAL DE ALTA DISPONIBILIDAD: PASO A PASO DESDE CERO
+# ==============================================================================
+
+echo "============ PASO 1: DESCARGAR IMÁGENES NECESARIAS ============"
+# Descargamos las versiones exactas para evitar conflictos de compatibilidad
+docker pull mysql:5.7
+docker pull nginx:alpine
+docker pull node:20-alpine
+
+echo "🔍 VERIFICACIÓN DE IMÁGENES:"
+docker images | grep -E "mysql|nginx|node"
+read -p "Presiona Enter para continuar..."
+
+# ==============================================================================
+
+echo "============ PASO 2: CREACIÓN DE LA RED AISLADA ============"
+# Creamos el switch virtual tipo bridge para la comunicación de los nodos
+docker network create --driver bridge red-corporativa
+
+echo "🔍 VERIFICACIÓN DE LA RED:"
+docker network ls | grep red-corporativa
+read -p "Presiona Enter para continuar..."
+
+# ==============================================================================
+
+echo "============ PASO 3: CREACIÓN DEL VOLUMEN PERSISTENTE ============"
+# Espacio en disco host reservado para el nodo Maestro
+docker volume create datos-maestro-prod
+
+echo "🔍 VERIFICACIÓN DEL VOLUMEN:"
+docker volume ls | grep datos-maestro-prod
+read -p "Presiona Enter para continuar..."
+
+# ==============================================================================
+
+echo "============ PASO 4: DESPLIEGUE DEL NODO MAESTRO ============"
+# Iniciamos el maestro con las variables de entorno necesarias para la replicación
+# server-id=1 identifica de forma única a este servidor en el clúster de replicación
+# log-bin activa el archivo binario donde se registrarán todos los cambios (INSERT, UPDATE)
+docker run -d \
+  --name nodo-maestro \
+  --network red-corporativa \
+  -v datos-maestro-prod:/var/lib/mysql \
+  -e MYSQL_ROOT_PASSWORD=root_password \
+  -e MYSQL_DATABASE=catalogodb \
+  mysql:5.7 --server-id=1 --log-bin=mysql-bin
+
+echo "⏳ Esperando 15 segundos a que MySQL Maestro inicialice por primera vez..."
+sleep 15
+
+echo "🔍 VERIFICACIÓN DEL CONTENEDOR MAESTRO:"
+docker ps | grep nodo-maestro
+read -p "Presiona Enter para continuar..."
+
+# ==============================================================================
+
+echo "============ PASO 5: OPERACIONES CRUD EN EL MAESTRO ============"
+# Creamos un script SQL local en la máquina Host para simular nuestra base de datos
+cat << 'EOF' > init.sql
+CREATE TABLE IF NOT EXISTS productos (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    nombre VARCHAR(100) NOT NULL,
+    precio DECIMAL(10,2) NOT NULL
+);
+INSERT INTO productos (nombre, precio) VALUES ('Laptop Gamer', 1250.00);
+INSERT INTO productos (nombre, precio) VALUES ('Mouse Óptico', 25.50);
+EOF
+
+echo "📥 Copiando el script SQL desde el Host hacia el interior del contenedor..."
+docker cp init.sql nodo-maestro:/tmp/init.sql
+
+echo "🛠️ Ejecutando el script dentro de MySQL Maestro..."
+docker exec -i nodo-maestro mysql -uroot -proot_password catalogodb < /tmp/init.sql
+
+echo "🔍 VERIFICACIÓN (READ / SELECT):"
+docker exec -i nodo-maestro mysql -uroot -proot_password catalogodb -e "SELECT * FROM productos;"
+
+echo "📝 PROBANDO INSERT DE UN NUEVO PRODUCTO:"
+docker exec -i nodo-maestro mysql -uroot -proot_password catalogodb -e "INSERT INTO productos (nombre, precio) VALUES ('Teclado Mecánico', 85.00);"
+
+echo "🔄 PROBANDO UPDATE DE UN PRODUCTO:"
+docker exec -i nodo-maestro mysql -uroot -proot_password catalogodb -e "UPDATE productos SET precio = 20.00 WHERE nombre = 'Mouse Óptico';"
+
+echo "🔍 VERIFICACIÓN DEL CRUD FINALIZADO EN EL MAESTRO:"
+docker exec -i nodo-maestro mysql -uroot -proot_password catalogodb -e "SELECT * FROM productos;"
+read -p "Presiona Enter para continuar con la replicación..."
+
+# ==============================================================================
+
+echo "============ PASO 6: CONFIGURAR PERMISOS DE REPLICACIÓN ============"
+# Creamos un usuario especial dentro del Maestro que los esclavos usarán para leer el archivo Binlog
+docker exec -i nodo-maestro mysql -uroot -proot_password -e "GRANT REPLICATION SLAVE ON *.* TO 'replica_user'@'%' IDENTIFIED BY 'replica_password'; FLUSH PRIVILEGES;"
+
+echo "📊 Obteniendo el estado del archivo binario del Maestro (Anota estos datos si lo haces manual):"
+docker exec -i nodo-maestro mysql -uroot -proot_password -e "SHOW MASTER STATUS;"
+read -p "Presiona Enter para crear y conectar los 3 esclavos..."
+
+# ==============================================================================
+
+echo "============ PASO 7: CREACIÓN Y CONEXIÓN DE LOS 3 ESCLAVOS ============"
+# Cada esclavo debe tener un 'server-id' único (2, 3 y 4) y la propiedad read_only activa
+
+for i in {1..3}
+do
+  SERVER_ID=$((i+1))
+  echo "🚀 Levantando e inyectando mysql-esclavo-$i (Server ID: $SERVER_ID)..."
+  
+  docker run -d \
+    --name nodo-esclavo-$i \
+    --network red-corporativa \
+    -e MYSQL_ROOT_PASSWORD=root_password \
+    mysql:5.7 --server-id=$SERVER_ID --read_only=1
+
+  # Esperamos un momento breve para evitar colisiones en la inicialización
+  sleep 5
+
+  echo "🔗 Vinculando el esclavo-$i al nodo-maestro..."
+  docker exec -i nodo-esclavo-$i mysql -uroot -proot_password -e "
+    CHANGE MASTER TO 
+    MASTER_HOST='nodo-maestro', 
+    MASTER_USER='replica_user', 
+    MASTER_PASSWORD='replica_password', 
+    MASTER_LOG_FILE='mysql-bin.000001', 
+    MASTER_LOG_POS=154; 
+    START SLAVE;"
+done
+
+echo "⏳ Esperando 5 segundos a que la sincronización de datos se complete..."
+sleep 5
+
+echo "🔍 VERIFICACIÓN DE REPLICACIÓN EN EL ESCLAVO 1 (Debe mostrar los mismos productos del Maestro):"
+docker exec -i nodo-esclavo-1 mysql -uroot -proot_password catalogodb -e "SELECT * FROM productos;"
+
+echo "🛑 VERIFICACIÓN DE REGLA DE SOLO LECTURA EN ESCLAVO 2 (Debe fallar si intentas un INSERT):"
+docker exec -i nodo-esclavo-2 mysql -uroot -proot_password catalogodb -e "INSERT INTO productos (nombre, precio) VALUES ('Intruso', 0); 2>/dev/null" || echo "✔ Correcto: El esclavo rechazó la escritura por estar en modo Read-Only."
+read -p "Presiona Enter para continuar con el Balanceador..."
+
+# ==============================================================================
+
+echo "============ PASO 8: CONFIGURACIÓN DEL BALANCEADOR NGINX ============"
+# Creamos el archivo de configuración de NGINX en el host para hacer Round-Robin sobre los esclavos
+cat << 'EOF' > nginx.conf
+events { worker_connections 1024; }
+stream {
+    upstream mysql_servers {
+        server nodo-esclavo-1:3306;
+        server nodo-esclavo-2:3306;
+        server nodo-esclavo-3:3306;
+    }
+    server {
+        listen 3306;
+        proxy_pass mysql_servers;
+    }
+}
+EOF
+
+# Levantamos NGINX exponiendo el puerto 3306 de la PC Host
+docker run -d \
+  --name balanceador-infraestructura \
+  --network red-corporativa \
+  -p 3306:3306 \
+  -v $(pwd)/nginx.conf:/etc/nginx/nginx.conf:ro \
+  nginx:alpine
+
+echo "⏳ Esperando a que NGINX configure el socket..."
+sleep 3
+
+echo "🔍 VERIFICACIÓN DEL BALANCEADOR:"
+docker ps | grep balanceador-infraestructura
+read -p "Presiona Enter para crear el Frontend..."
+
+# ==============================================================================
+
+echo "============ PASO 9: DESPLIEGUE DEL FRONTEND WEB ============"
+# Creamos la carpeta del frontend y su lógica en Node.js
+mkdir -p mi-frontend
+cat << 'EOF' > mi-frontend/server.js
+const http = require('http');
+const mysql = require('mysql');
+
+// Nos conectamos al BALANCEADOR de carga, no a los nodos individuales
+const connection = mysql.createConnection({
+  host: 'balanceador-infraestructura',
+  user: 'root',
+  password: 'root_password',
+  database: 'catalogodb'
+});
+
+const server = http.createServer((req, res) => {
+  connection.query('SELECT * FROM productos', (error, results) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    if (error) {
+      res.end(JSON.stringify({ error: error.message }));
+      return;
+    }
+    res.end(JSON.stringify({ mensaje: "Datos recuperados a través del Balanceador NGINX", nodo_origen: process.env.HOSTNAME, datos: results }));
+  });
+});
+
+server.listen(80, () => { console.log('Frontend corriendo en puerto 80'); });
+EOF
+
+# Creamos el paquete mínimo de dependencias para Node.js
+cat << 'EOF' > mi-frontend/package.json
+{
+  "name": "frontend-pro",
+  "version": "1.0.0",
+  "main": "server.js",
+  "dependencies": { "mysql": "^2.18.1" }
+}
+EOF
+
+# Creamos el Dockerfile para empaquetar nuestra aplicación
+cat << 'EOF' > mi-frontend/Dockerfile
+FROM node:20-alpine
+WORKDIR /app
+COPY package.json ./
+RUN npm install
+COPY server.js ./
+EXPOSE 80
+CMD ["node", "server.js"]
+EOF
+
+echo "🛠️ Construyendo la imagen personalizada del Frontend..."
+docker build -t mi-frontend-app ./mi-frontend
+
+echo "🚀 Ejecutando el contenedor del Frontend en el puerto público 8080 de tu PC..."
+docker run -d \
+  --name contenedor-frontend \
+  --network red-corporativa \
+  -p 8080:80 \
+  mi-frontend-app
+
+echo "⏳ Esperando la inicialización del servidor web..."
+sleep 3
+
+echo "🔍 VERIFICACIÓN FINAL EN EL NAVEGADOR:"
+echo "👉 Abre tu navegador e ingresa a: http://localhost:8080"
+echo "O ejecuta el siguiente comando de prueba en otra terminal:"
+echo "curl http://localhost:8080"
+echo "=============================================================================="

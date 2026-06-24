@@ -1,0 +1,261 @@
+================================================================================
+  GUÍA PASO A PASO: REPLICACIÓN Y BALANCEO DE CARGA DE BASE DE DATOS Y WEB
+================================================================================
+
+Esta guía contiene los comandos exactos y las verificaciones paso a paso para levantar toda la infraestructura del proyecto manualmente utilizando la terminal.
+
+Asegúrate de:
+1. Tener Docker Desktop iniciado y funcionando.
+2. Abrir tu terminal preferida (Git Bash, CMD, o PowerShell) y posicionarte en la carpeta del proyecto:
+   cd "e:\Sicnarf\Imagenes Gemini\modelo ai ecu def\entrenamiento\motion control\ejercicio practico docker"
+
+--------------------------------------------------------------------------------
+PASO 1: DESCARGAR IMÁGENES Y CONSTRUIR LA APLICACIÓN FLASK
+--------------------------------------------------------------------------------
+
+Comando para descargar las imágenes oficiales de MySQL y Nginx desde Docker Hub:
+docker pull mysql:5.7
+docker pull nginx:alpine
+
+Comando para construir la imagen de nuestra aplicación Flask local (dentro de la carpeta 'app'):
+docker build -t flask-ecuador-app ./app
+
+VERIFICACIÓN: Comprueba que las imágenes estén listas y guardadas en tu sistema local.
+docker images
+
+Deberías ver en la lista:
+- mysql (tag 5.7)
+- nginx (tag alpine)
+- flask-ecuador-app (tag latest)
+
+--------------------------------------------------------------------------------
+PASO 2: CREAR LA RED VIRTUAL (BRIDGE)
+--------------------------------------------------------------------------------
+
+Comando para crear la red que conectará todos nuestros contenedores:
+docker network create --driver bridge red-corporativa
+
+VERIFICACIÓN:
+docker network ls
+
+(Deberías ver 'red-corporativa' en la lista con el driver 'bridge').
+
+Comando de verificación detallada de la red:
+docker network inspect red-corporativa
+
+--------------------------------------------------------------------------------
+PASO 3: CREAR EL VOLUMEN DE DATOS PARA EL MAESTRO
+--------------------------------------------------------------------------------
+
+Comando para crear el almacenamiento persistente para la base de datos principal:
+docker volume create datos-maestro-prod
+
+VERIFICACIÓN:
+docker volume ls
+
+(Deberías ver 'datos-maestro-prod' en la lista).
+
+Comando de verificación detallada del volumen:
+docker volume inspect datos-maestro-prod
+
+--------------------------------------------------------------------------------
+PASO 4: CREAR Y CONFIGURAR EL CONTENEDOR MAESTRO (NODO-MAESTRO)
+--------------------------------------------------------------------------------
+
+Comando para levantar el contenedor de MySQL Maestro con logs binarios activados y server-id=1:
+docker run -d --name nodo-maestro --network red-corporativa -v datos-maestro-prod:/var/lib/mysql -e MYSQL_ROOT_PASSWORD=root_password -e MYSQL_DATABASE=catalogodb mysql:5.7 --server-id=1 --log-bin=mysql-bin --binlog-format=row
+
+VERIFICACIÓN: Comprobar que el contenedor esté corriendo y no se haya cerrado.
+docker ps
+
+Comando para ver los logs de arranque y verificar que MySQL se inició correctamente:
+docker logs nodo-maestro
+
+(Debes ver un log que diga algo como: "port: 3306  MySQL Community Server").
+
+--------------------------------------------------------------------------------
+PASO 5: COPIAR EL SCRIPT SQL E INICIALIZAR LA BASE DE DATOS (CRUD LOCAL)
+--------------------------------------------------------------------------------
+
+Comando para copiar el archivo de inicialización 'init.sql' desde tu PC Host hacia el interior del contenedor maestro:
+docker cp init.sql nodo-maestro:/init.sql
+
+Comando para ejecutar el script SQL dentro del contenedor y crear las tablas y registros iniciales:
+docker exec -i nodo-maestro mysql -uroot -proot_password catalogodb < init.sql
+
+VERIFICACIÓN CRUD (Lecturas y Escrituras en el Maestro):
+
+1. READ (Seleccionar datos iniciales):
+docker exec -it nodo-maestro mysql -uroot -proot_password catalogodb -e "SELECT * FROM provincias;"
+
+2. CREATE / INSERT (Crear un registro de prueba):
+docker exec -it nodo-maestro mysql -uroot -proot_password catalogodb -e "INSERT INTO provincias (nombre, capital, area, poblacion) VALUES ('PruebaProvincia', 'PruebaCapital', 1234.56, 999999);"
+
+3. UPDATE (Actualizar el registro de prueba):
+docker exec -it nodo-maestro mysql -uroot -proot_password catalogodb -e "UPDATE provincias SET poblacion = 1000000 WHERE nombre = 'PruebaProvincia';"
+
+4. READ (Confirmar cambios):
+docker exec -it nodo-maestro mysql -uroot -proot_password catalogodb -e "SELECT * FROM provincias WHERE nombre='PruebaProvincia';"
+
+5. DELETE (Limpiar el registro de prueba creado):
+docker exec -it nodo-maestro mysql -uroot -proot_password catalogodb -e "DELETE FROM provincias WHERE nombre = 'PruebaProvincia';"
+
+--------------------------------------------------------------------------------
+PASO 6: CONFIGURAR REPLICACIÓN EN EL MAESTRO Y LEER PARÁMETROS
+--------------------------------------------------------------------------------
+
+Comando para crear el usuario de replicación al que se conectarán los esclavos:
+docker exec -it nodo-maestro mysql -uroot -proot_password -e "CREATE USER 'replica_user'@'%' IDENTIFIED BY 'replica_password'; GRANT REPLICATION SLAVE ON *.* TO 'replica_user'@'%'; FLUSH PRIVILEGES;"
+
+Comando fundamental para conocer las coordenadas de replicación. CÓPIALAS EN UN BLOCK DE NOTAS:
+docker exec -it nodo-maestro mysql -uroot -proot_password -e "SHOW MASTER STATUS;"
+
+Deberías ver una salida parecida a esta:
++------------------+----------+--------------+------------------+-------------------+
+| File             | Position | Binlog_Do_DB | Binlog_Ignore_DB | Executed_Gtid_Set |
++------------------+----------+--------------+------------------+-------------------+
+| mysql-bin.000001 |      765 |              |                  |                   |
++------------------+----------+--------------+------------------+-------------------+
+
+* IMPORTANTE: Nota el nombre del archivo (File) y la posición (Position). Si tu posición es distinta (ej. 765, 154, 451, etc.), deberás usar ESE valor en el Paso 8.
+
+--------------------------------------------------------------------------------
+PASO 7: CREAR Y ARRANCAR LOS CONTENEDORES ESCLAVOS (1, 2 y 3)
+--------------------------------------------------------------------------------
+
+Comandos para levantar los tres contenedores esclavos en modo de solo lectura y con server-ids únicos:
+docker run -d --name nodo-esclavo-1 --network red-corporativa -e MYSQL_ROOT_PASSWORD=root_password mysql:5.7 --server-id=2 --read-only=1
+docker run -d --name nodo-esclavo-2 --network red-corporativa -e MYSQL_ROOT_PASSWORD=root_password mysql:5.7 --server-id=3 --read-only=1
+docker run -d --name nodo-esclavo-3 --network red-corporativa -e MYSQL_ROOT_PASSWORD=root_password mysql:5.7 --server-id=4 --read-only=1
+
+VERIFICACIÓN: Comprueba que los tres esclavos y el maestro estén listos y corriendo:
+docker ps
+
+--------------------------------------------------------------------------------
+PASO 8: ENLAZAR Y ACTIVAR LA REPLICACIÓN EN LOS ESCLAVOS
+--------------------------------------------------------------------------------
+
+Ejecuta los siguientes comandos en cada esclavo. 
+* NOTA: Reemplaza 'mysql-bin.000001' y '765' por los valores reales que obtuviste en el PASO 6.
+
+1. CONFIGURACIÓN E INICIO DE REPLICACIÓN EN EL ESCLAVO 1:
+docker exec -it nodo-esclavo-1 mysql -uroot -proot_password -e "CHANGE MASTER TO MASTER_HOST='nodo-maestro', MASTER_USER='replica_user', MASTER_PASSWORD='replica_password', MASTER_LOG_FILE='mysql-bin.000001', MASTER_LOG_POS=765; START SLAVE;"
+
+2. CONFIGURACIÓN E INICIO DE REPLICACIÓN EN EL ESCLAVO 2:
+docker exec -it nodo-esclavo-2 mysql -uroot -proot_password -e "CHANGE MASTER TO MASTER_HOST='nodo-maestro', MASTER_USER='replica_user', MASTER_PASSWORD='replica_password', MASTER_LOG_FILE='mysql-bin.000001', MASTER_LOG_POS=765; START SLAVE;"
+
+3. CONFIGURACIÓN E INICIO DE REPLICACIÓN EN EL ESCLAVO 3:
+docker exec -it nodo-esclavo-3 mysql -uroot -proot_password -e "CHANGE MASTER TO MASTER_HOST='nodo-maestro', MASTER_USER='replica_user', MASTER_PASSWORD='replica_password', MASTER_LOG_FILE='mysql-bin.000001', MASTER_LOG_POS=765; START SLAVE;"
+
+VERIFICACIÓN DE LA REPLICACIÓN:
+Ejecuta el siguiente comando para ver el estado del canal de replicación (ej. en el esclavo 1):
+docker exec -it nodo-esclavo-1 mysql -uroot -proot_password -e "SHOW SLAVE STATUS\G"
+
+* REQUISITO CRÍTICO: En la salida, busca las líneas:
+  Slave_IO_Running: Yes
+  Slave_SQL_Running: Yes
+Si ambas dicen 'Yes', ¡la replicación está funcionando perfectamente! (Repite con esclavo-2 y esclavo-3).
+
+PRUEBA FINAL DE REPLICACIÓN:
+1. Inserta un dato en el maestro:
+docker exec -it nodo-maestro mysql -uroot -proot_password catalogodb -e "INSERT INTO provincias (nombre, capital, area, poblacion) VALUES ('GalapagosReplicado', 'PuertoBaquerizo', 8010.0, 33000);"
+
+2. Consúltalo de inmediato en un esclavo:
+docker exec -it nodo-esclavo-1 mysql -uroot -proot_password catalogodb -e "SELECT * FROM provincias WHERE nombre='GalapagosReplicado';"
+
+(Deberías ver el registro allí sincronizado al instante).
+
+3. Comprueba que el esclavo NO permite escrituras directas (debe dar un error por estar en read-only):
+docker exec -it nodo-esclavo-1 mysql -uroot -proot_password catalogodb -e "INSERT INTO provincias (nombre, capital, area, poblacion) VALUES ('ErrorProvincia', 'ErrorCapital', 10, 10);"
+
+(El comando debe fallar con: "The MySQL server is running with the --read-only option").
+
+4. Borra el registro de prueba del maestro:
+docker exec -it nodo-maestro mysql -uroot -proot_password catalogodb -e "DELETE FROM provincias WHERE nombre='GalapagosReplicado';"
+
+--------------------------------------------------------------------------------
+PASO 9: CREAR EL BALANCEADOR DE CARGA TCP DE LA BASE DE DATOS (NGINX)
+--------------------------------------------------------------------------------
+
+Debido a que mapeamos el archivo de configuración 'nginx-db.conf' desde el Host, el comando de Docker varía ligeramente según la terminal que utilices en Windows:
+
+Si usas POWERSHELL:
+docker run -d --name balanceador-infraestructura --network red-corporativa -p 3306:3306 -v "${PWD}/nginx-db.conf:/etc/nginx/nginx.conf:ro" nginx:alpine
+
+Si usas GIT BASH (o Linux/MacOS):
+docker run -d --name balanceador-infraestructura --network red-corporativa -p 3306:3306 -v "$(pwd)/nginx-db.conf:/etc/nginx/nginx.conf:ro" nginx:alpine
+
+Si usas CMD estándar:
+docker run -d --name balanceador-infraestructura --network red-corporativa -p 3306:3306 -v "%cd%/nginx-db.conf:/etc/nginx/nginx.conf:ro" nginx:alpine
+
+VERIFICACIÓN DEL BALANCEO DE CARGA:
+Consulta el identificador de servidor ejecutando múltiples consultas consecutivas a través del balanceador en la red de Docker:
+
+docker run --rm --network red-corporativa mysql:5.7 mysql -h balanceador-infraestructura -uroot -proot_password -e "SELECT @@server_id;"
+docker run --rm --network red-corporativa mysql:5.7 mysql -h balanceador-infraestructura -uroot -proot_password -e "SELECT @@server_id;"
+docker run --rm --network red-corporativa mysql:5.7 mysql -h balanceador-infraestructura -uroot -proot_password -e "SELECT @@server_id;"
+
+Deberías ver cómo rota el ID del servidor en la respuesta (2, 3, 4) sucesivamente en orden Round-Robin.
+
+--------------------------------------------------------------------------------
+PASO 10: ARRANCAR LOS SERVIDORES DE LA APLICACIÓN FLASK
+--------------------------------------------------------------------------------
+
+Comandos para levantar dos instancias independientes de nuestra aplicación Flask conectadas a la red y a las variables correspondientes:
+docker run -d --name flask-app-1 --network red-corporativa -e DB_READ_HOST=balanceador-infraestructura -e DB_WRITE_HOST=nodo-maestro flask-ecuador-app
+docker run -d --name flask-app-2 --network red-corporativa -e DB_READ_HOST=balanceador-infraestructura -e DB_WRITE_HOST=nodo-maestro flask-ecuador-app
+
+VERIFICACIÓN:
+docker ps
+
+Verifica que 'flask-app-1' y 'flask-app-2' estén en estado 'Up'.
+Puedes ver los logs de arranque de la app Flask con:
+docker logs flask-app-1
+
+--------------------------------------------------------------------------------
+PASO 11: CREAR EL BALANCEADOR WEB HTTP (NGINX)
+--------------------------------------------------------------------------------
+
+Este balanceador escuchará peticiones HTTP externas en el puerto 80 del Host y las distribuirá entre las dos instancias Flask.
+
+Si usas POWERSHELL:
+docker run -d --name balanceador-web --network red-corporativa -p 80:80 -v "${PWD}/nginx-web.conf:/etc/nginx/nginx.conf:ro" nginx:alpine
+
+Si usas GIT BASH (o Linux/MacOS):
+docker run -d --name balanceador-web --network red-corporativa -p 80:80 -v "$(pwd)/nginx-web.conf:/etc/nginx/nginx.conf:ro" nginx:alpine
+
+Si usas CMD estándar:
+docker run -d --name balanceador-web --network red-corporativa -p 80:80 -v "%cd%/nginx-web.conf:/etc/nginx/nginx.conf:ro" nginx:alpine
+
+VERIFICACIÓN:
+docker ps
+
+(El contenedor 'balanceador-web' debe estar activo en la lista, mapeado a '0.0.0.0:80->80/tcp').
+
+--------------------------------------------------------------------------------
+PASO 12: COMPROBACIÓN EN EL NAVEGADOR Y PRUEBAS FINALES
+--------------------------------------------------------------------------------
+
+1. Abre tu navegador web preferido e ingresa a:
+   http://localhost/   (o http://127.0.0.1/)
+
+2. Verás el Dashboard interactivo con el mapa de Ecuador y los indicadores del clúster.
+3. Haz clic en diferentes provincias. Observa la tabla de la parte inferior ("Consola de Tráfico"). 
+   Verás cómo:
+   - El Servidor Web va rotando entre 'flask-app-1' y 'flask-app-2' (demuestra el balanceador HTTP).
+   - El Servidor de Base de Datos va rotando entre 'nodo-esclavo-1', 'nodo-esclavo-2' y 'nodo-esclavo-3' (demuestra el balanceador TCP).
+4. Elige una provincia (ej. Guayas), escribe una nueva población y presiona "Actualizar en Nodo Maestro".
+   - Esto enviará una escritura directa al contenedor principal.
+   - Si vuelves a hacer clic en Guayas (lectura a los esclavos), verás el valor actualizado de forma instantánea, demostrando que la replicación se ejecutó en tiempo real.
+
+--------------------------------------------------------------------------------
+COMANDOS DE LIMPIEZA (APAGAR Y ELIMINAR TODO EL CONTORNO)
+--------------------------------------------------------------------------------
+
+Para apagar la infraestructura completa y eliminar los contenedores, redes y volúmenes creados, ejecuta:
+
+docker stop balanceador-web flask-app-1 flask-app-2 balanceador-infraestructura nodo-esclavo-3 nodo-esclavo-2 nodo-esclavo-1 nodo-maestro
+docker rm balanceador-web flask-app-1 flask-app-2 balanceador-infraestructura nodo-esclavo-3 nodo-esclavo-2 nodo-esclavo-1 nodo-maestro
+docker network rm red-corporativa
+docker volume rm datos-maestro-prod
+================================================================================

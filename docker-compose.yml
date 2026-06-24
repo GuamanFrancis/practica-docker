@@ -1,0 +1,101 @@
+version: '3.8'
+
+# ==========================================
+# 🌐 SECCIÓN DE REDES
+# Comando terminal: docker network create --driver bridge red-corporativa
+# ¿Por qué?: El "driver: bridge" le dice a Docker que cree un switch virtual dentro de tu PC
+# para que los contenedores se puedan comunicar entre sí usando sus nombres como si fueran IPs.
+# ==========================================
+networks:
+  red-corporativa:
+    driver: bridge
+
+# ==========================================
+# 📂 SECCIÓN DE VOLÚMENES
+# Comando terminal: docker volume create datos-maestro-prod
+# ¿Por qué?: Crea un directorio seguro en el disco duro del Host (tu máquina) administrado por Docker.
+# ==========================================
+volumes:
+  datos-maestro-prod:
+
+services:
+  # ==========================================
+  # 👑 SERVICIO: NODO MAESTRO
+  # Comando terminal: docker run -d --name nodo-maestro --network red-corporativa -v datos-maestro-prod:/var/lib/mysql -e MYSQL_ROOT_PASSWORD=root_password -e MYSQL_DATABASE=catalogodb mysql:5.7
+  # Mapeo de conceptos:
+  #   - container_name: Equivale a la bandera --name
+  #   - environment: Equivale a pasar variables con la bandera -e
+  #   - volumes: Vincula el volumen global con la ruta interna con la bandera -v
+  #   - networks: Agrega el contenedor a la red con la bandera --network
+  # ==========================================
+  mysql-maestro:
+    image: mysql:5.7
+    container_name: nodo-maestro
+    environment:
+      MYSQL_ROOT_PASSWORD: root_password
+      MYSQL_DATABASE: catalogodb
+    volumes:
+      - datos-maestro-prod:/var/lib/mysql
+    networks:
+      - red-corporativa
+
+  # ==========================================
+  # 👥 SERVICIO: ESCLAVO 1
+  # Comando terminal: docker run -d --name nodo-esclavo-1 --network red-corporativa -e MYSQL_ROOT_PASSWORD=root_password mysql:5.7
+  # ¿Por qué "depends_on"?: En la terminal tú controlas el orden ejecutando el comando del maestro primero.
+  # En Compose, como todo se lee en un archivo, necesitas "depends_on" para decirle a Docker:
+  # "No ejecutes este comando run hasta que el servicio mysql-maestro esté activo".
+  # ==========================================
+  mysql-esclavo-1:
+    image: mysql:5.7
+    container_name: nodo-esclavo-1
+    environment:
+      MYSQL_ROOT_PASSWORD: root_password
+    depends_on:
+      - mysql-maestro
+    networks:
+      - red-corporativa
+
+  mysql-esclavo-2:
+    image: mysql:5.7
+    container_name: nodo-esclavo-2
+    environment:
+      MYSQL_ROOT_PASSWORD: root_password
+    depends_on:
+      - mysql-maestro
+    networks:
+      - red-corporativa
+
+  mysql-esclavo-3:
+    image: mysql:5.7
+    container_name: nodo-esclavo-3
+    environment:
+      MYSQL_ROOT_PASSWORD: root_password
+    depends_on:
+      - mysql-maestro
+    networks:
+      - red-corporativa
+
+  # ==========================================
+  # ⚖️ SERVICIO: BALANCEADOR NGINX
+  # Comando terminal: docker run -d --name balanceador-infraestructura --network red-corporativa -p 3306:3306 -v $(pwd)/nginx.conf:/etc/nginx/nginx.conf:ro nginx:alpine
+  # Mapeo de conceptos:
+  #   - ports: Equivale a la bandera -p 3306:3306 (Puerto PC : Puerto Contenedor).
+  #   - volumes: Aquí no usa un volumen de Docker, usa un "Bind Mount" (mapeo directo).
+  #     El "./nginx.conf" de Compose equivale a "$(pwd)/nginx.conf" en la terminal, lo cual
+  #     significa: "toma el archivo de la carpeta donde estoy parado ahora mismo en mi PC".
+  #     El ":ro" al final significa "Read Only" (Solo lectura), para que el contenedor no altere tu archivo original.
+  # ==========================================
+  balanceador-nginx:
+    image: nginx:alpine
+    container_name: balanceador-infraestructura
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - mysql-esclavo-1
+      - mysql-esclavo-2
+      - mysql-esclavo-3
+    networks:
+      - red-corporativa
